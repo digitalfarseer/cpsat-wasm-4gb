@@ -1,0 +1,143 @@
+name: Build CP-SAT WASM 4 GiB
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+      SOURCE_COMMIT: b5328eceb680d43d0d738bafd00c0f649f2f4a78
+    steps:
+      - name: Checkout pinned upstream source
+        uses: actions/checkout@v6
+        with:
+          repository: Axelwickm/or-tools-wasm
+          ref: b5328eceb680d43d0d738bafd00c0f649f2f4a78
+          submodules: recursive
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '26.13.1'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+          npm ci --prefix javascript
+      - name: Set CP-SAT memory limit
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('CMakeLists.txt')
+          src = p.read_text()
+          anchor = 'target_link_options(${CP_SAT_TARGET} PRIVATE'
+          assert src.count(anchor) == 1, 'Unexpected CMake layout'
+          assert 'MAXIMUM_MEMORY' not in src, 'Existing memory option requires review'
+          p.write_text(src.replace(anchor, anchor + '\n        "-sMAXIMUM_MEMORY=4GB"', 1))
+          PY
+          git diff -- CMakeLists.txt
+      - name: Configure and compile CP-SAT
+        shell: bash
+        run: |
+          scripts/ensure-emsdk.sh
+          source ./emsdk/emsdk_env.sh
+          emcc --version
+          cmake -S . -B build \
+            -DCMAKE_TOOLCHAIN_FILE="${EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake" \
+            -DBUILD_SHARED_LIBS=OFF
+          cmake --build build --target cp_sat_runtime cp_sat_runtime_asyncify cp_sat_runtime_node cp_sat_runtime_node_asyncify --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+          mkdir -p javascript/build/javascript
+          cp -a build/javascript/wasm build/javascript/node-wasm javascript/build/javascript/
+      - name: Apply upstream runtime patches
+        run: npm --prefix javascript run patch:wasm-runtime
+      - name: Verify memory imports and collect artifacts
+        shell: bash
+        run: |
+          mkdir -p output/wasm output/node-wasm
+          for base in cp_sat_runtime cp_sat_runtime_asyncify; do
+            for ext in js wasm wasm.map; do
+              cp "javascript/build/javascript/wasm/$base.$ext" output/wasm/
+            done
+          done
+          for base in cp_sat_runtime_node cp_sat_runtime_node_asyncify; do
+            for ext in js wasm wasm.map; do
+              cp "javascript/build/javascript/node-wasm/$base.$ext" output/node-wasm/
+            done
+          done
+          python3 - <<'PY' | tee output/memory-check.txt
+          from pathlib import Path
+          def limits_of_imports(b):
+              assert b[:8] == b'\x00asm\x01\x00\x00\x00'
+              pos = 8
+              def leb():
+                  nonlocal pos
+                  v = shift = 0
+                  while True:
+                      x = b[pos]; pos += 1
+                      v |= (x & 127) << shift
+                      if x < 128:
+                          return v
+                      shift += 7
+                      assert shift <= 63
+              def name():
+                  nonlocal pos
+                  n = leb(); v = b[pos:pos+n].decode(); pos += n
+                  return v
+              def limits():
+                  flags = leb(); lo = leb(); hi = leb() if flags & 1 else None
+                  return flags, lo, hi
+              while pos < len(b):
+                  section = b[pos]; pos += 1
+                  size = leb(); end = pos + size
+                  if section == 2:
+                      result = []
+                      for _ in range(leb()):
+                          module, field = name(), name()
+                          kind = b[pos]; pos += 1
+                          if kind == 0:
+                              leb()
+                          elif kind == 1:
+                              pos += 1; limits()
+                          elif kind == 2:
+                              result.append((module, field, *limits()))
+                          elif kind == 3:
+                              pos += 2
+                          elif kind == 4:
+                              leb(); leb()
+                          else:
+                              raise ValueError(f'Unsupported import kind {kind}')
+                      assert pos == end, 'Unexpected import encoding'
+                      return result
+                  pos = end
+              return []
+          files = sorted(Path('output').rglob('*.wasm'))
+          assert len(files) == 4, files
+          for p in files:
+              memories = limits_of_imports(p.read_bytes())
+              print(p, memories)
+              assert len(memories) == 1, memories
+              _, _, flags, minimum, maximum = memories[0]
+              assert flags == 3 and maximum == 65536, 'Expected shared wasm32 memory with 4 GiB max'
+          PY
+          for f in output/*/*.js; do node --check "$f"; done
+          git rev-parse HEAD > output/source-commit.txt
+          git submodule status --recursive > output/submodules.txt
+          git diff -- CMakeLists.txt > output/memory.patch
+          emsdk/upstream/emscripten/emcc --version > output/emscripten-version.txt
+          cp LICENSE output/LICENSE
+          (cd output && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+      - name: Upload compiled runtimes
+        uses: actions/upload-artifact@v7
+        with:
+          name: cpsat-wasm-2.2.1-4gb
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
