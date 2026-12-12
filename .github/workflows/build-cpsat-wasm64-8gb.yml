@@ -60,7 +60,24 @@ jobs:
                   }"""
           p.write_text(src.replace(old, new, 1))
           PY
-          git diff -- CMakeLists.txt javascript/cp_sat_api.cc
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path('ortools/constraint_solver/constraint_solveri.h')
+          src = p.read_text()
+          # Select the hash overload by actual pointer width, not CPU names.
+          pattern = (r'(inline uint64_t Hash1\(void\* const ptr\)\s*\{\s*)'
+                     r'#if[^\n]*\\\n[^\n]*\n'
+                     r'(\s*return Hash1\(reinterpret_cast<uint64_t>\(ptr\)\);\s*'
+                     r'#else\s*return Hash1\(reinterpret_cast<uint32_t>\(ptr\)\);\s*#endif)')
+          matches = list(re.finditer(pattern, src))
+          assert len(matches) == 1, 'Unexpected pointer hash layout; inspect source before patching'
+          assert matches[0].group(0).count('defined(__x86_64__)') == 1
+          src = re.sub(pattern, lambda m: m[1] + '#if UINTPTR_MAX == UINT64_MAX\n' + m[2], src, count=1)
+          p.write_text(src)
+          PY
+          git diff --check
+          git diff -- CMakeLists.txt javascript/cp_sat_api.cc ortools/constraint_solver/constraint_solveri.h
       - name: Configure and compile CP-SAT
         shell: bash
         run: |
@@ -70,6 +87,16 @@ jobs:
           emcc -m64 -dM -E -x c /dev/null > wasm64-macros.txt
           grep -Fx '#define __SIZEOF_POINTER__ 8' wasm64-macros.txt
           grep -Fx '#define __SIZEOF_SIZE_T__ 8' wasm64-macros.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          src = Path('ortools/constraint_solver/constraint_solveri.h').read_text()
+          matches = re.findall(r'inline uint64_t Hash1\(void\* const ptr\)\s*\{[^}]*\}', src)
+          assert len(matches) == 1 and 'UINTPTR_MAX == UINT64_MAX' in matches[0]
+          Path('pointer-hash-check.cc').write_text('#include <stdint.h>\nuint64_t Hash1(uint32_t);\nuint64_t Hash1(uint64_t);\n' + matches[0] + '\n')
+          PY
+          em++ -m64 -std=c++17 -fsyntax-only pointer-hash-check.cc
+          em++ -m32 -std=c++17 -fsyntax-only pointer-hash-check.cc
           cmake -S . -B build-wasm64 \
             -DCMAKE_TOOLCHAIN_FILE="${EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake" \
             -DCMAKE_C_FLAGS=-m64 \
@@ -155,7 +182,7 @@ jobs:
           for f in output/*/*.js; do node --check "$f"; done
           git rev-parse HEAD > output/source-commit.txt
           git submodule status --recursive > output/submodules.txt
-          git diff -- CMakeLists.txt javascript/cp_sat_api.cc > output/memory64.patch
+          git diff -- CMakeLists.txt javascript/cp_sat_api.cc ortools/constraint_solver/constraint_solveri.h > output/memory64.patch
           cp wasm64-macros.txt output/wasm64-macros.txt
           printf '{"type":"module"}\n' > output/package.json
           emsdk/upstream/emscripten/emcc --version > output/emscripten-version.txt
