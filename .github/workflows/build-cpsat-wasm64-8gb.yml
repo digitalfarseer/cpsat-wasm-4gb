@@ -78,7 +78,50 @@ jobs:
           PY
           git diff --check
           git diff -- CMakeLists.txt javascript/cp_sat_api.cc ortools/constraint_solver/constraint_solveri.h
+      - name: Adapt JSPI pthread lifetime patch to memory64
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('scripts/patch_jspi_pthread_entry.ts')
+          src = p.read_text()
+          assert 'Unsupported Emscripten JSPI pthread entry lifetime' in src
+          assert 'var result=WebAssembly.promising(getWasmTableEntry(ptr))(arg);' in src
+          PY
+          cat > scripts/patch_jspi_pthread_entry.ts <<'JS'
+          // Retain the upstream JSPI lifetime workaround for both pointer widths.
+          // The memory64 dynCall includes BigInt arguments and a Number result conversion.
+          export function patchJspiPthreadEntry(runtime) {
+            if (!runtime.includes('WebAssembly.promising') || !runtime.includes('var invokeEntryPoint=')) return runtime;
+            const head = 'var invokeEntryPoint=async(ptr,arg)=>{';
+            const tail = 'finish(result)};';
+            const start = runtime.indexOf(head);
+            const end = runtime.indexOf(tail, start);
+            if (start < 0 || end < 0) throw new Error('Unsupported Emscripten JSPI pthread entry');
+            const entry = runtime.slice(start, end + tail.length);
+            const marker = 'runtimeKeepalivePush();try{result=await ';
+            if (entry.includes(marker)) return runtime;
+            const wait = 'result=await result;finish(result)';
+            // Capture the complete compiler-generated expression, including ABI conversion.
+            const matches = [...entry.matchAll(/\bvar result=([^;]+);/g)];
+            if (matches.length !== 1 || entry.split(wait).length !== 2) {
+              throw new Error('Unsupported JSPI pthread entry structure: ' + entry);
+            }
+            const [statement, expression] = matches[0];
+            const is32 = expression === 'WebAssembly.promising(getWasmTableEntry(ptr))(arg)';
+            const is64 = expression.includes('WebAssembly.promising(getWasmTableEntry(ptr))') &&
+                         expression.includes('BigInt(') && expression.includes('.then(Number)');
+            if (!is32 && !is64) throw new Error('Unknown JSPI pthread invocation ABI: ' + expression);
+            const replacement = 'var result;' + marker + expression + '}finally{runtimeKeepalivePop()}';
+            const patched = entry.replace(statement, () => replacement).replace(wait, 'finish(result)');
+            console.log('Patched JSPI pthread lifetime (' + (is64 ? 'memory64' : 'memory32') + '): ' + expression);
+            return runtime.slice(0, start) + patched + runtime.slice(end + tail.length);
+          }
+          JS
+          git diff --check
+          git diff -- scripts/patch_jspi_pthread_entry.ts
       - name: Configure and compile CP-SAT
+        id: compile
         shell: bash
         run: |
           scripts/ensure-emsdk.sh
@@ -97,6 +140,40 @@ jobs:
           PY
           em++ -m64 -std=c++17 -fsyntax-only pointer-hash-check.cc
           em++ -m32 -std=c++17 -fsyntax-only pointer-hash-check.cc
+          # Check the real generated memory64 JSPI entry before the expensive OR-Tools build.
+          mkdir -p preflight
+          cat > preflight/thread.cc <<'CPP'
+          #include <thread>
+          #include <emscripten/emscripten.h>
+          extern "C" EMSCRIPTEN_KEEPALIVE int test_thread() {
+            int result = 0;
+            std::thread t([&] { result = 42; });
+            t.join();
+            return result;
+          }
+          CPP
+          for env in node web,worker; do
+            em++ -m64 -O3 -pthread -fexceptions --no-entry preflight/thread.cc \
+              -sMODULARIZE=1 -sEXPORT_ES6=1 -sEXPORT_NAME=cpSatModule -sASSERTIONS=0 \
+              -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=8GB -sMALLOC=mimalloc \
+              -sJSPI=2 -sASYNCIFY_IGNORE_INDIRECT=1 \
+              "-sJSPI_EXPORTS=['__wasm_call_ctors','test_thread']" \
+              -sPTHREAD_POOL_SIZE=2 -sPTHREAD_POOL_SIZE_STRICT=2 \
+              "-sENVIRONMENT=$env" -o "preflight/$env.mjs"
+            node --input-type=module - "preflight/$env.mjs" <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import {patchJspiPthreadEntry} from './scripts/patch_jspi_pthread_entry.ts';
+          const file = process.argv[2];
+          const original = readFileSync(file, 'utf8');
+          const patched = patchJspiPthreadEntry(original);
+          assert.notEqual(patched, original, 'Expected real JSPI pthread entry patch');
+          assert.equal(patchJspiPthreadEntry(patched), patched, 'Patch must be idempotent');
+          writeFileSync(file, patched);
+          console.log('PASS generated memory64 JSPI entry:', file);
+          JS
+            node --check "preflight/$env.mjs"
+          done
           cmake -S . -B build-wasm64 \
             -DCMAKE_TOOLCHAIN_FILE="${EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake" \
             -DCMAKE_C_FLAGS=-m64 \
@@ -107,8 +184,43 @@ jobs:
           cmake --build build-wasm64 --target cp_sat_runtime cp_sat_runtime_node --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
           mkdir -p javascript/build/javascript
           cp -a build-wasm64/javascript/wasm build-wasm64/javascript/node-wasm javascript/build/javascript/
+      - name: Preserve original binaries before JS patching
+        shell: bash
+        run: |
+          mkdir -p raw-output/wasm raw-output/node-wasm
+          cp -a build-wasm64/javascript/wasm/. raw-output/wasm/
+          cp -a build-wasm64/javascript/node-wasm/. raw-output/node-wasm/
+          git rev-parse HEAD > raw-output/source-commit.txt
+          git submodule status --recursive > raw-output/submodules.txt
+          git diff -- CMakeLists.txt javascript/cp_sat_api.cc ortools/constraint_solver/constraint_solveri.h scripts/patch_jspi_pthread_entry.ts > raw-output/memory64.patch
+          cp wasm64-macros.txt raw-output/wasm64-macros.txt
+          emsdk/upstream/emscripten/emcc --version > raw-output/emscripten-version.txt
+          cp LICENSE raw-output/LICENSE
+          printf '%s\n' 'UNPATCHED: compiler output only; not validated, not for extension installation.' > raw-output/STATUS.txt
+          printf '{"type":"module"}\n' > raw-output/package.json
+          (cd raw-output && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+      - name: Upload raw WASM64 binaries for recovery
+        uses: actions/upload-artifact@v7
+        with:
+          name: cpsat-wasm-2.2.1-wasm64-8gb-raw
+          path: raw-output/
+          if-no-files-found: error
+          retention-days: 7
       - name: Apply upstream runtime patches
-        run: npm --prefix javascript run patch:wasm-runtime
+        shell: bash
+        run: |
+          npm --prefix javascript run patch:wasm-runtime 2>&1 | tee postprocess.log
+      - name: Upload postprocessing diagnostics on failure
+        if: failure() && steps.compile.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: cpsat-wasm64-postprocess-diagnostics
+          path: |
+            postprocess.log
+            javascript/build/javascript/wasm/*.js
+            javascript/build/javascript/node-wasm/*.js
+          if-no-files-found: warn
+          retention-days: 7
       - name: Verify memory imports and collect artifacts
         id: collect
         shell: bash
@@ -182,7 +294,7 @@ jobs:
           for f in output/*/*.js; do node --check "$f"; done
           git rev-parse HEAD > output/source-commit.txt
           git submodule status --recursive > output/submodules.txt
-          git diff -- CMakeLists.txt javascript/cp_sat_api.cc ortools/constraint_solver/constraint_solveri.h > output/memory64.patch
+          git diff -- CMakeLists.txt javascript/cp_sat_api.cc ortools/constraint_solver/constraint_solveri.h scripts/patch_jspi_pthread_entry.ts > output/memory64.patch
           cp wasm64-macros.txt output/wasm64-macros.txt
           printf '{"type":"module"}\n' > output/package.json
           emsdk/upstream/emscripten/emcc --version > output/emscripten-version.txt
