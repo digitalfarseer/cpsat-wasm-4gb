@@ -1,0 +1,276 @@
+name: Build CP-SAT WASM64 8 GiB (JSPI)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+      SOURCE_COMMIT: b5328eceb680d43d0d738bafd00c0f649f2f4a78
+    steps:
+      - name: Checkout pinned upstream source
+        uses: actions/checkout@v6
+        with:
+          repository: Axelwickm/or-tools-wasm
+          ref: b5328eceb680d43d0d738bafd00c0f649f2f4a78
+          submodules: recursive
+          persist-credentials: false
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '26.13.1'
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+          npm ci --prefix javascript
+      - name: Configure experimental wasm64 ABI and memory limit
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('CMakeLists.txt')
+          src = p.read_text()
+          anchor = 'target_link_options(${CP_SAT_TARGET} PRIVATE'
+          assert src.count(anchor) == 1, 'Unexpected CMake layout'
+          assert 'MAXIMUM_MEMORY' not in src, 'Existing memory option requires review'
+          p.write_text(src.replace(anchor, anchor + '\n        "-sMAXIMUM_MEMORY=8GB"', 1))
+          PY
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('javascript/cp_sat_api.cc')
+          src = p.read_text()
+          # Explicitly convert i64 callback offsets/lengths to safe JS numbers.
+          old = 'if (sink) sink($1, HEAPU8.slice($2, $2 + $3));'
+          assert src.count(old) == 1, 'Unexpected callback bridge layout'
+          new = """if (sink) {
+                    const ptr = Number($2);
+                    const len = Number($3);
+                    if (!Number.isSafeInteger(ptr) || !Number.isSafeInteger(len) ||
+                        ptr < 0 || len < 0 || (len && !ptr) || ptr + len > HEAPU8.byteLength)
+                      throw new Error('CP-SAT wasm64 callback outside heap');
+                    sink($1, HEAPU8.slice(ptr, ptr + len));
+                  }"""
+          p.write_text(src.replace(old, new, 1))
+          PY
+          git diff -- CMakeLists.txt javascript/cp_sat_api.cc
+      - name: Configure and compile CP-SAT
+        shell: bash
+        run: |
+          scripts/ensure-emsdk.sh
+          source ./emsdk/emsdk_env.sh
+          emcc --version
+          emcc -m64 -dM -E -x c /dev/null > wasm64-macros.txt
+          grep -Fx '#define __SIZEOF_POINTER__ 8' wasm64-macros.txt
+          grep -Fx '#define __SIZEOF_SIZE_T__ 8' wasm64-macros.txt
+          cmake -S . -B build-wasm64 \
+            -DCMAKE_TOOLCHAIN_FILE="${EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake" \
+            -DCMAKE_C_FLAGS=-m64 \
+            -DCMAKE_CXX_FLAGS=-m64 \
+            -DCMAKE_EXE_LINKER_FLAGS=-m64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF
+          cmake --build build-wasm64 --target cp_sat_runtime cp_sat_runtime_node --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+          mkdir -p javascript/build/javascript
+          cp -a build-wasm64/javascript/wasm build-wasm64/javascript/node-wasm javascript/build/javascript/
+      - name: Apply upstream runtime patches
+        run: npm --prefix javascript run patch:wasm-runtime
+      - name: Verify memory imports and collect artifacts
+        id: collect
+        shell: bash
+        run: |
+          mkdir -p output/wasm output/node-wasm
+          for base in cp_sat_runtime; do
+            for ext in js wasm wasm.map; do
+              cp "javascript/build/javascript/wasm/$base.$ext" output/wasm/
+            done
+          done
+          for base in cp_sat_runtime_node; do
+            for ext in js wasm wasm.map; do
+              cp "javascript/build/javascript/node-wasm/$base.$ext" output/node-wasm/
+            done
+          done
+          python3 - <<'PY' | tee output/memory-check.txt
+          from pathlib import Path
+          def limits_of_imports(b):
+              assert b[:8] == b'\x00asm\x01\x00\x00\x00'
+              pos = 8
+              def leb():
+                  nonlocal pos
+                  v = shift = 0
+                  while True:
+                      x = b[pos]; pos += 1
+                      v |= (x & 127) << shift
+                      if x < 128:
+                          return v
+                      shift += 7
+                      assert shift <= 63
+              def name():
+                  nonlocal pos
+                  n = leb(); v = b[pos:pos+n].decode(); pos += n
+                  return v
+              def limits():
+                  flags = leb(); lo = leb(); hi = leb() if flags & 1 else None
+                  return flags, lo, hi
+              while pos < len(b):
+                  section = b[pos]; pos += 1
+                  size = leb(); end = pos + size
+                  if section == 2:
+                      result = []
+                      for _ in range(leb()):
+                          module, field = name(), name()
+                          kind = b[pos]; pos += 1
+                          if kind == 0:
+                              leb()
+                          elif kind == 1:
+                              pos += 1; limits()
+                          elif kind == 2:
+                              result.append((module, field, *limits()))
+                          elif kind == 3:
+                              pos += 2
+                          elif kind == 4:
+                              leb(); leb()
+                          else:
+                              raise ValueError(f'Unsupported import kind {kind}')
+                      assert pos == end, 'Unexpected import encoding'
+                      return result
+                  pos = end
+              return []
+          files = sorted(Path('output').rglob('*.wasm'))
+          assert len(files) == 2, files
+          for p in files:
+              memories = limits_of_imports(p.read_bytes())
+              print(p, memories)
+              assert len(memories) == 1, memories
+              _, _, flags, minimum, maximum = memories[0]
+              assert flags == 7 and maximum == 131072, 'Expected shared memory64 with 8 GiB max'
+          PY
+          for f in output/*/*.js; do node --check "$f"; done
+          git rev-parse HEAD > output/source-commit.txt
+          git submodule status --recursive > output/submodules.txt
+          git diff -- CMakeLists.txt javascript/cp_sat_api.cc > output/memory64.patch
+          cp wasm64-macros.txt output/wasm64-macros.txt
+          printf '{"type":"module"}\n' > output/package.json
+          emsdk/upstream/emscripten/emcc --version > output/emscripten-version.txt
+          cp LICENSE output/LICENSE
+      - name: Smoke test JSPI CP-SAT and addresses above 4 GiB
+        shell: bash
+        run: |
+          cat > output/smoke.mjs <<'JS'
+          import assert from 'node:assert/strict';
+          import { pathToFileURL } from 'node:url';
+          import { resolve } from 'node:path';
+          const file = process.argv[2];
+          const wasm32 = process.argv.includes('--wasm32-baseline');
+          if (!wasm32) assert.equal(typeof WebAssembly.promising, 'function', 'Node must support JSPI');
+          const {default: createModule} = await import(pathToFileURL(resolve(file)).href);
+          const m = await createModule({noExitRuntime:true});
+          const width = wasm32 ? 4 : 8;
+          const ptr = x => { const n = Number(x); assert(Number.isSafeInteger(n) && n >= 0, `Invalid address ${x}`); return n; };
+          const call = (name, ret, types, args, async=false) => m.ccall(name, ret, types, args, async ? {async:true} : undefined);
+          const allocations = [];
+          function alloc(n) {
+            const p = ptr(call('malloc','pointer',['pointer'],[n]));
+            assert(p && p+n <= m.HEAPU8.byteLength, `malloc(${n}) failed: ${p}`);
+            allocations.push(p); return p;
+          }
+          const view = () => new DataView(m.HEAPU8.buffer);
+          const readLength = p => width===8 ? ptr(view().getBigUint64(p,true)) : view().getUint32(p,true);
+          const writeLength = p => width===8 ? view().setBigUint64(p,0n,true) : view().setUint32(p,0,true);
+          const model = Uint8Array.from(Buffer.from('12070a01611202000122180a010019000000000000f0bf220affffffffffffffffff01','hex'));
+          // Synthetic model: one Boolean a, maximize a. num_workers=206; max_time_in_seconds=36.
+          const workers = Math.min(4, m.PThread.unusedWorkers.length);
+          assert(workers >= 2, `Insufficient worker capacity: ${workers}`);
+          const params = Uint8Array.of(0xf0,0x0c,workers,0xa1,0x02,0,0,0,0,0,0,0x24,0x40);
+          function bufferAt(p, bytes){ assert(p+bytes.length<=m.HEAPU8.byteLength); m.HEAPU8.set(bytes,p); }
+          async function stats(response, scratch) {
+            const len = scratch+8192;
+            writeLength(len);
+            bufferAt(scratch,response);
+            const p = ptr(await call('cp_sat_statistics','pointer',['pointer','number','number','pointer'],[scratch,response.length,1,len]));
+            try {
+              const n=readLength(len); assert(p && n>0 && n<65536 && p+n<=m.HEAPU8.byteLength);
+              const text=new TextDecoder().decode(m.HEAPU8.slice(p,p+n));
+              assert.equal(call('cp_sat_statistics_failed','number',[],[]),0,text);
+              assert.match(text,/status:\s+OPTIMAL/); assert.match(text,/objective:\s+1(?:\s|$)/);
+              assert.match(text,/best_bound:\s+1(?:\s|$)/);
+              console.log(text);
+            } finally { if(p) call('free_buffer',null,['pointer'],[p]); }
+          }
+          async function solve(scratch,label){
+            const modelPtr=scratch, paramsPtr=scratch+1024, len=scratch+2048;
+            bufferAt(modelPtr,model);bufferAt(paramsPtr,params);writeLength(len);
+            let solutions=0,bounds=0;
+            m.__ortoolsCpSatCallbacks={sinks:new Map([[1,(type,payload)=>{
+              assert(payload instanceof Uint8Array && payload.length>0);
+              if(type===1){assert.equal(payload[0],8);solutions++;}
+              if(type===2){assert.equal(payload.length,8);assert(Number.isFinite(new DataView(payload.buffer,payload.byteOffset,8).getFloat64(0,true)));bounds++;}
+            }]])};
+            const interrupt=ptr(call('cp_sat_interrupt_address','pointer',[],[]));
+            assert(interrupt>0 && interrupt<m.HEAPU8.byteLength);
+            Atomics.store(m.HEAPU8,interrupt,0);
+            const p=ptr(await call('solve_model_with_callback_events','pointer',
+              ['pointer','pointer','pointer','pointer','number','number','pointer'],
+              [modelPtr,model.length,paramsPtr,params.length,3,1,len],true));
+            try {
+              const n=readLength(len);
+              assert(p && n>0 && n<8192 && p+n<=m.HEAPU8.byteLength,`Invalid response ${p}/${n}`);
+              const bytes=m.HEAPU8.slice(p,p+n);
+              assert.equal(bytes[0],8);assert.equal(bytes[1],4,'Expected OPTIMAL');
+              assert(solutions>0,'Expected solution callback');
+              console.log('Response', {label,workers,modelPtr,paramsPtr,lengthPtr:len,responsePtr:p,length:n,solutions,bounds,heap:m.HEAPU8.byteLength});
+              await stats(bytes,scratch);
+            }finally{if(p)call('free_buffer',null,['pointer'],[p]);m.__ortoolsCpSatCallbacks.sinks.clear();}
+          }
+          try{
+            const low=alloc(65536);
+            await solve(low,'low-address');
+            if(!wasm32){
+              const chunk=1024**3;
+              for(let i=0;i<5;i++){
+                const p=alloc(chunk); m.HEAPU8[p]=17+i;m.HEAPU8[p+chunk-1]=37+i;
+              }
+              const high=Math.max(...allocations.slice(1))+chunk-65536;
+              assert(high>2**32 && high+65536<=m.HEAPU8.byteLength,'Expected real >4 GiB address');
+              assert(m.HEAPU8.byteLength>2**32);
+              for(let i=0;i<5;i++){
+                const p=allocations[i+1]; assert.equal(m.HEAPU8[p],17+i);assert.equal(m.HEAPU8[p+chunk-1],37+i);
+              }
+              await solve(high,'above-4-GiB');
+              console.log('PASS actual >4 GiB allocation, high-address input/result-length/statistics buffer, JSPI callbacks and optimal solve');
+            }else console.log('PASS wasm32 baseline of smoke script (no high allocation)');
+          }finally{
+            for(const p of allocations.reverse())call('free',null,['pointer'],[p]);
+            m.PThread.terminateAllThreads();
+          }
+          JS
+          set +e
+          timeout 180 node output/smoke.mjs output/node-wasm/cp_sat_runtime_node.js 2>&1 | tee output/smoke-test.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo PASS > output/smoke-status.txt
+          else
+            echo "FAIL (exit $rc)" > output/smoke-status.txt
+          fi
+          exit "$rc"
+      - name: Record checksums
+        if: always() && steps.collect.outcome == 'success'
+        shell: bash
+        run: |
+          (cd output && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+      - name: Upload compiled runtimes (candidate even if smoke test failed)
+        if: always() && steps.collect.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: cpsat-wasm-2.2.1-wasm64-8gb
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
